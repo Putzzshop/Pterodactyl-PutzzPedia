@@ -1,14 +1,24 @@
-name: Build & Deploy APK
+name: Universal Auto Build APK
 
 on:
   workflow_dispatch:
     inputs:
       chat_id:
         description: 'Telegram Chat ID tujuan'
+        required: true
+      file_id:
+        description: 'Telegram file_id yang diupload user'
+        required: true
+      file_name:
+        description: 'Nama asli file'
         required: false
-        default: ''
+        default: 'source.zip'
+      app_name:
+        description: 'Nama Aplikasi'
+        required: false
+        default: 'MyApp'
       build_type:
-        description: 'Tipe Build (debug atau release)'
+        description: 'debug atau release'
         type: choice
         options:
           - debug
@@ -30,35 +40,298 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v7
-
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Give execute permission for gradlew
-        run: chmod +x ./gradlew
-
-      - name: Build APK
+      - name: Download File dari Telegram & Auto-Detect Proyek
+        id: prepare
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          FILE_ID: ${{ inputs.file_id }}
+          FILE_NAME: ${{ inputs.file_name }}
         run: |
-          if [ "${{ inputs.build_type }}" == "release" ]; then
-            ./gradlew assembleRelease
-          else
-            ./gradlew assembleDebug
+          mkdir -p user_upload extracted_src
+          GET_FILE_JSON=$(curl -s "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getFile?file_id=${FILE_ID}")
+          FILE_PATH=$(echo "$GET_FILE_JSON" | jq -r '.result.file_path // empty')
+
+          if [ -z "$FILE_PATH" ]; then
+            echo "Gagal mengambil file dari Telegram: $GET_FILE_JSON"
+            exit 1
           fi
 
+          curl -sL "https://api.telegram.org/file/bot${TELEGRAM_BOT_TOKEN}/${FILE_PATH}" -o "user_upload/${FILE_NAME}"
+
+          EXT="${FILE_NAME##*.}"
+          EXT_LOWER=$(echo "$EXT" | tr '[:upper:]' '[:lower:]')
+
+          if [ "$EXT_LOWER" = "html" ] || [ "$EXT_LOWER" = "htm" ]; then
+            cp "user_upload/${FILE_NAME}" "extracted_src/index.html"
+            echo "project_type=html" >> $GITHUB_OUTPUT
+            echo "project_dir=$(pwd)/extracted_src" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          if [ "$EXT_LOWER" = "zip" ]; then
+            unzip -q "user_upload/${FILE_NAME}" -d extracted_src
+            rm -rf extracted_src/__MACOSX
+
+            PUBSPEC=$(find extracted_src -maxdepth 3 -name "pubspec.yaml" | head -n 1)
+            GRADLE_FILE=$(find extracted_src -maxdepth 3 \( -name "build.gradle" -o -name "build.gradle.kts" \) | head -n 1)
+            HTML_FILE=$(find extracted_src -maxdepth 3 -iname "index.html" | head -n 1)
+
+            if [ -n "$PUBSPEC" ]; then
+              echo "project_type=flutter" >> $GITHUB_OUTPUT
+              echo "project_dir=$(dirname "$(realpath "$PUBSPEC")")" >> $GITHUB_OUTPUT
+            elif [ -n "$GRADLE_FILE" ]; then
+              # Jika build.gradle ada di dalam folder app/, naik 1 tingkat ke root project
+              DIR_GRADLE=$(dirname "$(realpath "$GRADLE_FILE")")
+              if [ "$(basename "$DIR_GRADLE")" = "app" ] && [ -f "$(dirname "$DIR_GRADLE")/settings.gradle" -o -f "$(dirname "$DIR_GRADLE")/settings.gradle.kts" ]; then
+                DIR_GRADLE=$(dirname "$DIR_GRADLE")
+              fi
+              echo "project_type=android" >> $GITHUB_OUTPUT
+              echo "project_dir=$DIR_GRADLE" >> $GITHUB_OUTPUT
+            elif [ -n "$HTML_FILE" ]; then
+              echo "project_type=html" >> $GITHUB_OUTPUT
+              echo "project_dir=$(dirname "$(realpath "$HTML_FILE")")" >> $GITHUB_OUTPUT
+            else
+              ANY_HTML=$(find extracted_src -maxdepth 3 -iname "*.html" | head -n 1)
+              if [ -n "$ANY_HTML" ]; then
+                HTML_DIR=$(dirname "$(realpath "$ANY_HTML")")
+                cp "$ANY_HTML" "$HTML_DIR/index.html"
+                echo "project_type=html" >> $GITHUB_OUTPUT
+                echo "project_dir=$HTML_DIR" >> $GITHUB_OUTPUT
+              else
+                echo "Struktur ZIP tidak dikenali! Pastikan berisi pubspec.yaml (Flutter), build.gradle (Android), atau index.html (Web)."
+                exit 1
+              fi
+            fi
+          else
+            echo "Format file .$EXT_LOWER tidak didukung. Kirim file .zip atau .html"
+            exit 1
+          fi
+
+      # ==================== MODE 1: FLUTTER ====================
+      - name: Setup Flutter SDK
+        if: steps.prepare.outputs.project_type == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Build APK Flutter
+        if: steps.prepare.outputs.project_type == 'flutter'
+        working-directory: ${{ steps.prepare.outputs.project_dir }}
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create .
+          fi
+          flutter pub get
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            flutter build apk --release
+          else
+            flutter build apk --debug
+          fi
+
+      # ==================== MODE 2: ANDROID NATIVE ====================
+      - name: Setup Gradle (Android Native)
+        if: steps.prepare.outputs.project_type == 'android'
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build APK Android Native
+        if: steps.prepare.outputs.project_type == 'android'
+        working-directory: ${{ steps.prepare.outputs.project_dir }}
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            $GRADLE_CMD assembleRelease
+          else
+            $GRADLE_CMD assembleDebug
+          fi
+
+      # ==================== MODE 3: HTML / WEB WRAPPER ====================
+      - name: Setup Gradle (HTML Wrapper)
+        if: steps.prepare.outputs.project_type == 'html'
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Bungkus HTML ke Proyek Android WebView & Build APK
+        if: steps.prepare.outputs.project_type == 'html'
+        run: |
+          SAFE_NAME=$(echo "${{ inputs.app_name }}" | sed 's/[^a-zA-Z0-9 _-]//g' | xargs)
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="MyWebApp"
+          SLUG=$(echo "$SAFE_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g')
+          [ -z "$SLUG" ] && SLUG="app"
+          PKG_ID="com.builder.w${SLUG}"
+
+          mkdir -p web_wrapper/app/src/main/java/com/builder/app
+          mkdir -p web_wrapper/app/src/main/res/values
+          mkdir -p web_wrapper/app/src/main/assets/www
+
+          cp -r "${{ steps.prepare.outputs.project_dir }}"/* web_wrapper/app/src/main/assets/www/
+
+          cat << 'EOF' > web_wrapper/settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "WebWrapper"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > web_wrapper/build.gradle
+          plugins {
+              id 'com.android.application' version '8.6.0' apply false
+          }
+          EOF
+
+          cat << 'EOF' > web_wrapper/gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          EOF
+
+          cat << EOF > web_wrapper/app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.builder.app'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId "${PKG_ID}"
+                  minSdk 24
+                  targetSdk 35
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.debug
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat << EOF > web_wrapper/app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">${SAFE_NAME}</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > web_wrapper/app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > web_wrapper/app/src/main/java/com/builder/app/MainActivity.java
+          package com.builder.app;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.KeyEvent;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          public class MainActivity extends Activity {
+              private WebView webView;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  webView = new WebView(this);
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setAllowFileAccess(true);
+                  settings.setAllowContentAccess(true);
+                  settings.setAllowFileAccessFromFileURLs(true);
+                  settings.setAllowUniversalAccessFromFileURLs(true);
+                  settings.setDatabaseEnabled(true);
+
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebChromeClient(new WebChromeClient());
+                  webView.loadUrl("file:///android_asset/www/index.html");
+                  setContentView(webView);
+              }
+
+              @Override
+              public boolean onKeyDown(int keyCode, KeyEvent event) {
+                  if (keyCode == KeyEvent.KEYCODE_BACK && webView.canGoBack()) {
+                      webView.goBack();
+                      return true;
+                  }
+                  return super.onKeyDown(keyCode, event);
+              }
+          }
+          EOF
+
+          cd web_wrapper
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            gradle assembleRelease
+          else
+            gradle assembleDebug
+          fi
+
+      # ==================== CARI APK, DEPLOY & KIRIM ====================
       - name: Locate Built APK
         id: find_apk
         run: |
-          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ "${{ steps.prepare.outputs.project_type }}" = "html" ]; then
+            SEARCH_DIR="web_wrapper"
+          else
+            SEARCH_DIR="${{ steps.prepare.outputs.project_dir }}"
+          fi
+
+          APK_PATH=$(find "$SEARCH_DIR" -path "*/outputs/*" -name "*.apk" ! -name "*androidTest*" -type f | head -n 1)
           if [ -z "$APK_PATH" ]; then
-            echo "APK tidak ditemukan!"
+            echo "File APK tidak ditemukan setelah build!"
             exit 1
           fi
           echo "apk_path=$APK_PATH" >> $GITHUB_OUTPUT
@@ -66,7 +339,7 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: app-${{ inputs.build_type }}
+          name: ${{ inputs.app_name }}-${{ inputs.build_type }}
           path: ${{ steps.find_apk.outputs.apk_path }}
           retention-days: 7
           archive: false
@@ -78,20 +351,19 @@ jobs:
         run: |
           TAG_NAME="v$(date +'%Y.%m.%d-%H%M%S')"
           gh release create "$TAG_NAME" "${{ steps.find_apk.outputs.apk_path }}" \
-            --title "APK Build $TAG_NAME (${{ inputs.build_type }})" \
-            --notes "Automated build & deploy via Telegram Bot dari branch \`${{ github.ref_name }}\`."
+            --title "${{ inputs.app_name }} (${{ inputs.build_type }}) $TAG_NAME" \
+            --notes "Built from ${{ inputs.file_name }} (type: ${{ steps.prepare.outputs.project_type }})"
 
-      - name: Kirim File APK ke Telegram
+      - name: Kirim APK ke Telegram
         if: success()
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TARGET_CHAT_ID: ${{ inputs.chat_id || secrets.TELEGRAM_CHAT_ID }}
+          TARGET_CHAT_ID: ${{ inputs.chat_id }}
           APK_PATH: ${{ steps.find_apk.outputs.apk_path }}
         run: |
-          if [ -z "$TARGET_CHAT_ID" ]; then exit 0; fi
           FILE_SIZE=$(stat -c%s "$APK_PATH")
           if [ "$FILE_SIZE" -le 52428800 ]; then
-            CAPTION=$(printf "📦 File APK (%s) — %s" "${{ inputs.build_type }}" "${{ github.repository }}")
+            CAPTION=$(printf "📦 %s (%s)\n⚙️ Engine: %s" "${{ inputs.app_name }}" "${{ inputs.build_type }}" "${{ steps.prepare.outputs.project_type }}")
             curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
               -F "chat_id=${TARGET_CHAT_ID}" \
               -F "document=@${APK_PATH}" \
